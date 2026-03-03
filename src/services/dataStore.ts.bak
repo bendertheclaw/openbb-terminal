@@ -1,0 +1,204 @@
+import { OpenBBService } from './openbb'
+
+export interface PriceData {
+  symbol: string
+  price: number
+  open: number
+  high: number
+  low: number
+  change: number
+  changePct: number
+  volume: number
+  timestamp: number
+  isReal: boolean // Whether this is from API or fallback
+}
+
+class DataStore {
+  private data: Map<string, PriceData> = new Map()
+  private subscribers: Set<(data: PriceData[]) => void> = new Set()
+  private updateInterval: ReturnType<typeof setInterval> | null = null
+  private symbols: string[] = ['AAPL', 'MSFT', 'GOOGL', 'TSLA', 'BTC']
+  private isInitialized = false
+
+  // Real market prices (approximate for fallback)
+  private fallbackPrices: Record<string, Partial<PriceData>> = {
+    'AAPL': { price: 228.50, open: 226.20, high: 230.15, low: 225.80, volume: 45000000 },
+    'MSFT': { price: 425.80, open: 422.50, high: 428.20, low: 421.00, volume: 22000000 },
+    'GOOGL': { price: 168.35, open: 166.80, high: 169.50, low: 166.20, volume: 18000000 },
+    'TSLA': { price: 246.70, open: 242.00, high: 249.50, low: 241.50, volume: 98000000 },
+    'BTC': { price: 68587.00, open: 67200.00, high: 69100.00, low: 66800.00, volume: 28000000000 } // Real price from user
+  }
+
+  async init() {
+    if (this.isInitialized) return
+    
+    // Try to get real data from API
+    await this.fetchRealData()
+    
+    // Start polling for updates
+    this.startPolling()
+    this.isInitialized = true
+  }
+
+  private async fetchRealData() {
+    console.log('Fetching real market data...')
+    
+    for (const symbol of this.symbols) {
+      try {
+        const quote = await OpenBBService.getQuote(symbol)
+        
+        if (quote && quote.price > 0) {
+          // Use real API data
+          this.data.set(symbol, {
+            symbol,
+            price: quote.price,
+            open: quote.open,
+            high: quote.high,
+            low: quote.low,
+            change: quote.change,
+            changePct: quote.changePercent,
+            volume: quote.volume,
+            timestamp: Date.now(),
+            isReal: true
+          })
+          console.log(`${symbol}: REAL $${quote.price.toFixed(2)}`)
+        } else {
+          // Use fallback
+          this.setFallback(symbol)
+        }
+      } catch {
+        this.setFallback(symbol)
+      }
+    }
+    
+    this.notify()
+  }
+
+  private setFallback(symbol: string) {
+    const f = this.fallbackPrices[symbol]
+    if (!f) return
+    
+    const price = f.price || 100
+    const open = f.open || price
+    
+    this.data.set(symbol, {
+      symbol,
+      price,
+      open,
+      high: f.high || price,
+      low: f.low || price,
+      change: price - open,
+      changePct: ((price - open) / open) * 100,
+      volume: f.volume || 0,
+      timestamp: Date.now(),
+      isReal: false
+    })
+    console.log(`${symbol}: FALLBACK $${price.toFixed(2)}`)
+  }
+
+  private startPolling() {
+    // Poll API every 5 seconds for fresh data
+    this.updateInterval = setInterval(async () => {
+      for (const symbol of this.symbols) {
+        try {
+          const quote = await OpenBBService.getQuote(symbol)
+          if (quote && quote.price) {
+            this.updatePrice(symbol, quote.price)
+          }
+        } catch {}
+      }
+    }, 5000)
+  }
+
+  subscribe(callback: (data: PriceData[]) => void): () => void {
+    this.subscribers.add(callback)
+    // Send current data immediately
+    if (this.data.size > 0) {
+      callback(this.getAll())
+    }
+    return () => this.subscribers.delete(callback)
+  }
+
+  getAll(): PriceData[] {
+    return Array.from(this.data.values())
+  }
+
+  get(symbol: string): PriceData | undefined {
+    return this.data.get(symbol)
+  }
+
+  updatePrice(symbol: string, price: number) {
+    const item = this.data.get(symbol)
+    if (!item) return
+
+    const updated: PriceData = {
+      ...item,
+      price,
+      high: Math.max(item.high, price),
+      low: Math.min(item.low, price),
+      change: price - item.open,
+      changePct: ((price - item.open) / item.open) * 100,
+      timestamp: Date.now()
+    }
+
+    this.data.set(symbol, updated)
+    this.notify()
+  }
+
+  stop() {
+    if (this.updateInterval) clearInterval(this.updateInterval)
+  }
+
+  private notify() {
+    const data = this.getAll()
+    this.subscribers.forEach(cb => cb(data))
+  }
+}
+
+export const dataStore = new DataStore()
+
+  // Add new symbol to store
+  addSymbol(symbol: string, quote: any) {
+    if (this.data.has(symbol)) return
+    
+    this.symbols.push(symbol)
+    
+    if (quote) {
+      this.data.set(symbol, {
+        symbol,
+        price: quote.price,
+        open: quote.open,
+        high: quote.high,
+        low: quote.low,
+        change: quote.change,
+        changePct: quote.changePercent,
+        volume: quote.volume,
+        timestamp: Date.now(),
+        isReal: true
+      })
+    } else {
+      // Default fallback for new symbol
+      const price = 100
+      this.data.set(symbol, {
+        symbol,
+        price,
+        open: price * 0.98,
+        high: price * 1.02,
+        low: price * 0.97,
+        change: 0,
+        changePct: 0,
+        volume: 1000000,
+        timestamp: Date.now(),
+        isReal: false
+      })
+    }
+    
+    this.notify()
+  }
+
+  // Remove symbol from store
+  removeSymbol(symbol: string) {
+    this.data.delete(symbol)
+    this.symbols = this.symbols.filter(s => s !== symbol)
+    this.notify()
+  }
